@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -31,18 +30,17 @@ async function filesUnder(root) {
   return files;
 }
 
-async function copyFile(source, root, relative) {
+async function writeBundleFile(root, relative, content) {
   const target = path.join(root, ...relative.split("/"));
   await mkdir(path.dirname(target), { recursive: true, mode: 0o755 });
-  await writeFile(target, await readFile(source), { mode: 0o644 });
+  await writeFile(target, content, { mode: 0o644 });
   await chmod(target, 0o644);
 }
 
-async function buildTree(root) {
-  const records = [];
+async function buildBundle() {
+  const files = new Map();
   const add = async (source, relative) => {
-    await copyFile(source, root, relative);
-    records.push({ path: relative, sha256: digest(await readFile(source)) });
+    files.set(relative, await readFile(source));
   };
   for (const name of ["package.json", "package-lock.json", "README.md", "Containerfile"]) {
     await add(path.join(serviceRoot, name), `services/nacl-mcp/${name}`);
@@ -63,10 +61,10 @@ async function buildTree(root) {
   const topologyFixture = "tests/codex-plugin/scripts/neo4j-image-fixture.mjs";
   await add(path.join(repoRoot, topologyFixture), topologyFixture);
   await add(path.join(repoRoot, "LICENSE"), "LICENSE");
-  records.sort((left, right) => left.path.localeCompare(right.path));
-  const bundledService = path.join(root, "services", "nacl-mcp");
-  const packageJson = JSON.parse(await readFile(path.join(bundledService, "package.json"), "utf8"));
-  const lockfile = JSON.parse(await readFile(path.join(bundledService, "package-lock.json"), "utf8"));
+  const records = [...files].map(([name, content]) => ({ path: name, sha256: digest(content) }))
+    .sort((left, right) => left.path.localeCompare(right.path));
+  const packageJson = JSON.parse(files.get("services/nacl-mcp/package.json").toString("utf8"));
+  const lockfile = JSON.parse(files.get("services/nacl-mcp/package-lock.json").toString("utf8"));
   const node = packageJson.engines?.node;
   const mcpSdk = lockfile.packages?.["node_modules/@modelcontextprotocol/sdk"]?.version;
   if (!node || !mcpSdk) throw new Error("Public MCP bundle requires a Node engine range and a locked MCP SDK version.");
@@ -78,8 +76,9 @@ async function buildTree(root) {
     sourceFiles: records,
     sourceDigest: digest(records.map((record) => `${record.path}\0${record.sha256}`).join("\n")),
   };
-  await writeFile(path.join(root, "bundle-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
-  return manifest;
+  files.set("bundle-manifest.json", Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`));
+  const archive = archiveTree(files);
+  return { files, archive, sourceDigest: manifest.sourceDigest, archiveSha256: digest(archive) };
 }
 
 function octal(value, width) {
@@ -116,50 +115,76 @@ function tarHeader(name, size) {
   return header;
 }
 
-async function archiveTree(root, destination) {
+function archivePathOrder(left, right) {
+  // Preserve the original depth-first traversal of sorted directory entries.
+  const a = left.split("/");
+  const b = right.split("/");
+  for (let index = 0; index < Math.min(a.length, b.length); index++) {
+    const order = a[index].localeCompare(b[index]);
+    if (order) return order;
+  }
+  return a.length - b.length;
+}
+
+function archiveTree(files) {
   const chunks = [];
-  for (const filename of await filesUnder(root)) {
-    const content = await readFile(filename);
-    chunks.push(tarHeader(unix(path.relative(root, filename)), content.length), content);
+  for (const name of [...files.keys()].sort(archivePathOrder)) {
+    const content = files.get(name);
+    chunks.push(tarHeader(name, content.length), content);
     const remainder = content.length % 512;
     if (remainder) chunks.push(Buffer.alloc(512 - remainder));
   }
   chunks.push(Buffer.alloc(1024));
-  const archive = Buffer.concat(chunks);
-  await writeFile(destination, archive, { mode: 0o644 });
-  return digest(archive);
+  return Buffer.concat(chunks);
 }
 
-async function oneBuild(parent, name) {
-  const root = path.join(parent, name);
-  await mkdir(root, { recursive: true, mode: 0o755 });
-  const manifest = await buildTree(root);
-  const archive = path.join(parent, `${name}.tar`);
-  const archiveSha256 = await archiveTree(root, archive);
-  return { root, archive, sourceDigest: manifest.sourceDigest, archiveSha256 };
+async function publish(bundle) {
+  const temporary = await mkdtemp(path.join(serviceRoot, ".nacl-public-mcp-build-"));
+  const staged = path.join(temporary, "next");
+  const previous = path.join(temporary, "previous");
+  let keepPrevious = false;
+  try {
+    await mkdir(staged, { mode: 0o700 });
+    for (const [name, content] of bundle.files) {
+      await writeBundleFile(staged, `${bundleName}/${name}`, content);
+    }
+    await writeBundleFile(staged, `${bundleName}.tar`, bundle.archive);
+
+    let hadPrevious = true;
+    try {
+      await rename(outputRoot, previous);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      hadPrevious = false;
+    }
+    try {
+      await rename(staged, outputRoot);
+    } catch (error) {
+      if (hadPrevious) {
+        try {
+          await rename(previous, outputRoot);
+        } catch (restoreError) {
+          keepPrevious = true;
+          throw new AggregateError([error, restoreError], `Could not publish or restore dist. Previous bundle kept at ${previous}`);
+        }
+      }
+      throw error;
+    }
+  } finally {
+    if (!keepPrevious) await rm(temporary, { recursive: true, force: true });
+  }
 }
 
 const check = process.argv.slice(2).includes("--check");
 if (process.argv.slice(2).some((value) => value !== "--check")) throw new Error("Only --check is supported.");
-const temporary = await mkdtemp(path.join(os.tmpdir(), "nacl-public-mcp-build-"));
-try {
-  const first = await oneBuild(temporary, "first");
-  const second = await oneBuild(temporary, "second");
-  if (first.sourceDigest !== second.sourceDigest || first.archiveSha256 !== second.archiveSha256) {
-    throw new Error("Public MCP bundle is not reproducible.");
-  }
-  if (check) {
-    process.stdout.write(`Public MCP bundle is reproducible (${first.sourceDigest}, archive ${first.archiveSha256}).\n`);
-  } else {
-    await rm(second.root, { recursive: true, force: true });
-    await rm(second.archive, { force: true });
-    await rename(first.root, path.join(temporary, bundleName));
-    await rename(first.archive, path.join(temporary, `${bundleName}.tar`));
-    await rm(outputRoot, { recursive: true, force: true });
-    await mkdir(path.dirname(outputRoot), { recursive: true });
-    await rename(temporary, outputRoot);
-    process.stdout.write(`Built services/nacl-mcp/dist/${bundleName} deterministically (${first.archiveSha256}).\n`);
-  }
-} finally {
-  if (await stat(temporary).catch(() => null)) await rm(temporary, { recursive: true, force: true });
+const first = await buildBundle();
+const second = await buildBundle();
+if (first.sourceDigest !== second.sourceDigest || first.archiveSha256 !== second.archiveSha256) {
+  throw new Error("Public MCP bundle is not reproducible.");
+}
+if (check) {
+  process.stdout.write(`Public MCP bundle is reproducible (${first.sourceDigest}, archive ${first.archiveSha256}).\n`);
+} else {
+  await publish(first);
+  process.stdout.write(`Built services/nacl-mcp/dist/${bundleName} deterministically (${first.archiveSha256}).\n`);
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,16 +25,20 @@ async function filesUnder(root) {
   return files;
 }
 
-function run(command, args, cwd) {
+function invoke(command, args, cwd, overrides = {}) {
   // The extracted package's test runner must start as a standalone runner.
-  const env = { ...process.env };
+  const env = { ...process.env, ...overrides };
   delete env.NODE_TEST_CONTEXT;
-  const result = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 120_000 });
+  return spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 120_000 });
+}
+
+function run(command, args, cwd, overrides) {
+  const result = invoke(command, args, cwd, overrides);
   assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
   return result;
 }
 
-test("deterministic public MCP archive is exact, self-testing, and checkout-independent", async () => {
+test("deterministic public MCP archive is exact, self-testing, and checkout-independent", async (t) => {
   run("npm", ["run", "build"], serviceRoot);
   const archive = path.join(serviceRoot, "dist", "nacl-public-mcp-bundle.tar");
   const temporary = await mkdtemp(path.join(os.tmpdir(), "nacl-public-mcp-archive-"));
@@ -58,6 +62,62 @@ test("deterministic public MCP archive is exact, self-testing, and checkout-inde
     run("npm", ["test"], extractedService);
     run("npm", ["run", "check"], extractedService);
     run(process.execPath, ["--input-type=module", "-e", "const s=await import('./src/service.mjs'); const e=await import('./src/entrypoint.mjs'); if(typeof s.createNaclMcpService!=='function'||typeof e.loadDeployment!=='function'||typeof e.main!=='function') process.exit(1)"], extractedService);
+
+    const dist = path.join(extractedService, "dist");
+    const previous = path.join(dist, "previous.txt");
+    const builder = "./scripts/build-bundle.mjs";
+    await mkdir(dist);
+    await writeFile(previous, "previous bundle\n");
+
+    await t.test("check needs no writable temporary directory", async () => {
+      const before = await readdir(extractedService);
+      run(process.execPath, [builder, "--check"], extractedService, { TMPDIR: path.join(dist, "absent") });
+      assert.equal(await readFile(previous, "utf8"), "previous bundle\n");
+      assert.deepEqual(await readdir(dist), ["previous.txt"]);
+      assert.deepEqual(await readdir(extractedService), before);
+    });
+
+    await t.test("failed publication restores the previous dist", async () => {
+      const before = await readdir(extractedService);
+      const preload = `data:text/javascript,${encodeURIComponent(`
+        import fs from "node:fs/promises";
+        import { syncBuiltinESMExports } from "node:module";
+        import { basename } from "node:path";
+        const rename = fs.rename;
+        let failed = false;
+        fs.rename = async (source, target) => {
+          if (!failed && basename(target) === "dist") {
+            failed = true;
+            throw new Error("injected publication failure");
+          }
+          return rename(source, target);
+        };
+        syncBuiltinESMExports();
+      `)}`;
+      const result = invoke(process.execPath, ["--import", preload, builder], extractedService, { TMPDIR: temporary });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /injected publication failure/);
+      assert.equal(await readFile(previous, "utf8"), "previous bundle\n");
+      assert.deepEqual(await readdir(extractedService), before);
+    });
+
+    await t.test("publishes when TMPDIR and dist are on different filesystems", async (crossDevice) => {
+      const alternate = await stat("/dev/shm").catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!alternate || alternate.dev === (await stat(extractedService)).dev) {
+        crossDevice.skip("no separate temporary filesystem");
+        return;
+      }
+      const otherTmp = await mkdtemp("/dev/shm/nacl-bundle-test-");
+      try {
+        run(process.execPath, [builder], extractedService, { TMPDIR: otherTmp });
+        assert.deepEqual(await readdir(dist), ["nacl-public-mcp-bundle", "nacl-public-mcp-bundle.tar"]);
+        assert.deepEqual(await readFile(path.join(dist, "nacl-public-mcp-bundle.tar")), await readFile(archive));
+      } finally {
+        await rm(otherTmp, { recursive: true, force: true });
+      }
+    });
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
