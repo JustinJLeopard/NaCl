@@ -47,6 +47,10 @@ test("deterministic public MCP archive is exact, self-testing, and checkout-inde
     assert.ok(actual.includes("services/nacl-mcp/test/transport-contract.test.mjs"));
 
     const extractedService = path.join(temporary, "services", "nacl-mcp");
+    const packageJson = JSON.parse(await readFile(path.join(extractedService, "package.json"), "utf8"));
+    const lockfile = JSON.parse(await readFile(path.join(extractedService, "package-lock.json"), "utf8"));
+    assert.equal(manifest.runtime.node, packageJson.engines.node);
+    assert.equal(manifest.runtime.mcpSdk, lockfile.packages["node_modules/@modelcontextprotocol/sdk"].version);
     run("npm", ["ci", "--ignore-scripts"], extractedService);
     run("npm", ["test"], extractedService);
     run("npm", ["run", "check"], extractedService);

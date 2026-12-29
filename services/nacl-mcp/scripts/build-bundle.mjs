@@ -61,10 +61,16 @@ async function buildTree(root) {
   }
   await add(path.join(repoRoot, "LICENSE"), "LICENSE");
   records.sort((left, right) => left.path.localeCompare(right.path));
+  const bundledService = path.join(root, "services", "nacl-mcp");
+  const packageJson = JSON.parse(await readFile(path.join(bundledService, "package.json"), "utf8"));
+  const lockfile = JSON.parse(await readFile(path.join(bundledService, "package-lock.json"), "utf8"));
+  const node = packageJson.engines?.node;
+  const mcpSdk = lockfile.packages?.["node_modules/@modelcontextprotocol/sdk"]?.version;
+  if (!node || !mcpSdk) throw new Error("Public MCP bundle requires a Node engine range and a locked MCP SDK version.");
   const manifest = {
     schemaVersion: 1,
     package: "@nacl/public-mcp",
-    runtime: { node: ">=20.0.0", mcpSdk: "1.29.0", protocol: "2025-11-25" },
+    runtime: { node, mcpSdk, protocol: "2025-11-25" },
     entrypoint: "services/nacl-mcp/src/entrypoint.mjs",
     sourceFiles: records,
     sourceDigest: digest(records.map((record) => `${record.path}\0${record.sha256}`).join("\n")),
