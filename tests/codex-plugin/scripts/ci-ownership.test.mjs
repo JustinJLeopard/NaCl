@@ -47,7 +47,7 @@ test("generic, Claude, and Codex workflows retain separate owners", async () => 
 
   assert.match(codex, /name: Test Codex Plugin Contracts/);
   assert.match(codex, /node-version: '20'/);
-  assert.match(codex, /python-version: '3\.11\.9'/);
+  assert.match(codex, /python-version: '3\.11'/);
   assert.match(codex, /--require-hashes/);
   assert.match(codex, /tests\/codex-plugin\/requirements-validator\.txt/);
   assert.match(codex, /node scripts\/build-codex-plugin\.mjs --check/);
