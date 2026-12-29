@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -17,10 +17,111 @@ const launcherSource = path.join(bootstrap, "project-neo4j-launcher.mjs");
 const supplySource = path.join(bootstrap, "neo4j-mcp-supply.mjs");
 const planRunner = path.join(packagedBootstrap, "plan-project-graph.mjs");
 const binaryInstaller = path.join(packagedBootstrap, "install-pinned-neo4j-mcp.mjs");
+const bundleBuilder = path.join(repoRoot, "scripts", "build-codex-skills-only.mjs");
 
 function run(command, args, options = {}) {
   return spawnSync(command, args, { encoding: "utf8", timeout: 30_000, ...options });
 }
+
+test("Skills-only publication restores the previous bundle if the final move fails", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nacl-skills-only-rollback-"));
+  const output = path.join(root, "bundle");
+  const previous = path.join(output, "previous.txt");
+  try {
+    await mkdir(output);
+    await writeFile(previous, "previous bundle\n");
+    const preload = `data:text/javascript,${encodeURIComponent(`
+      import fs from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const cp = fs.cp;
+      const rename = fs.rename;
+      let failed = false;
+      const failFinalPublish = (publish) => async (source, target, ...options) => {
+        if (!failed && target === ${JSON.stringify(output)}) {
+          failed = true;
+          throw new Error("injected Skills-only publication failure");
+        }
+        return publish(source, target, ...options);
+      };
+      fs.cp = failFinalPublish(cp);
+      fs.rename = failFinalPublish(rename);
+      syncBuiltinESMExports();
+    `)}`;
+    const result = run(process.execPath, ["--import", preload, bundleBuilder, "--output", output]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /injected Skills-only publication failure/);
+    assert.deepEqual(await readdir(root), ["bundle"]);
+    assert.deepEqual(await readdir(output), ["previous.txt"]);
+    assert.equal(await readFile(previous, "utf8"), "previous bundle\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Skills-only publication replaces previous output with TMPDIR on another filesystem", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "nacl-skills-only-output-"));
+  let otherTmp;
+  try {
+    const alternate = await stat("/dev/shm").catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!alternate || alternate.dev === (await stat(root)).dev) {
+      t.skip("no separate temporary filesystem");
+      return;
+    }
+    otherTmp = await mkdtemp("/dev/shm/nacl-skills-only-test-").catch((error) => {
+      if (!["EACCES", "EPERM", "EROFS"].includes(error.code)) throw error;
+      t.skip(`alternate temporary filesystem is unwritable (${error.code})`);
+    });
+    if (!otherTmp) return;
+    const output = path.join(root, "bundle");
+    await mkdir(output);
+    await writeFile(path.join(output, "previous.txt"), "previous bundle\n");
+    const result = run(process.execPath, [bundleBuilder, "--output", output], { env: { ...process.env, TMPDIR: otherTmp } });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.deepEqual(await readdir(root), ["bundle"]);
+    assert.deepEqual((await readdir(output)).sort(), [".codex-plugin", "LICENSE", "assets", "skills"]);
+    assert.ok((await readdir(path.join(output, "skills"))).includes("nacl-init"));
+    assert.deepEqual(await readdir(otherTmp), []);
+  } finally {
+    if (otherTmp) await rm(otherTmp, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Skills-only publication reports a retained previous bundle if cleanup fails", async (t) => {
+  if (process.platform === "win32" || process.getuid() === 0) {
+    t.skip("requires an unprivileged POSIX user");
+    return;
+  }
+  const root = await mkdtemp(path.join(os.tmpdir(), "nacl-skills-only-cleanup-"));
+  const output = path.join(root, "bundle");
+  const locked = path.join(output, "locked");
+  try {
+    await mkdir(locked, { recursive: true });
+    await writeFile(path.join(locked, "file"), "previous bundle\n");
+    await chmod(locked, 0o555);
+    const result = run(process.execPath, [bundleBuilder, "--output", output]);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const [retained] = (await readdir(root)).filter((name) => name.startsWith(".nacl-skills-only-"));
+    assert.ok(retained, result.stderr);
+    const staging = path.join(root, retained);
+    assert.ok(result.stderr.includes(staging), result.stderr);
+    assert.equal(await readFile(path.join(staging, "previous", "locked", "file"), "utf8"), "previous bundle\n");
+    assert.ok((await readdir(path.join(output, "skills"))).includes("nacl-init"));
+  } finally {
+    const folders = [locked];
+    for (const name of await readdir(root)) {
+      if (name.startsWith(".nacl-skills-only-")) folders.push(path.join(root, name, "previous", "locked"));
+    }
+    for (const folder of folders) {
+      await chmod(folder, 0o755).catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 function binding(root) {
   return [
