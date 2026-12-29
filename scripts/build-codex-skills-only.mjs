@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
@@ -86,7 +85,7 @@ function payloadTreeSha(records) {
   return sha256(Buffer.from(records.map(({ path: relative, mode, size, sha256: digest }) => `${relative}\0${mode}\0${size}\0${digest}`).join("\n"), "utf8"));
 }
 
-async function writeDeterministicZip(root, output) {
+async function buildDeterministicZip(root) {
   const records = await artifactFiles(root);
   const local = [];
   const central = [];
@@ -135,10 +134,8 @@ async function writeDeterministicZip(root, output) {
   end.writeUInt16LE(records.length, 10);
   end.writeUInt32LE(centralBytes.length, 12);
   end.writeUInt32LE(offset, 16);
-  await mkdir(path.dirname(output), { recursive: true });
-  const archive = Buffer.concat([...local, centralBytes, end]);
-  await writeFile(output, archive, { mode: 0o644 });
-  return { fileCount: records.length, size: archive.length, sha256: sha256(archive) };
+  const bytes = Buffer.concat([...local, centralBytes, end]);
+  return { fileCount: records.length, bytes, sha256: sha256(bytes) };
 }
 
 async function copyTree(source, destination) {
@@ -295,7 +292,6 @@ function skillsOnlyManifest(source) {
 }
 
 async function build(destination) {
-  await rm(destination, { recursive: true, force: true });
   await mkdir(path.join(destination, ".codex-plugin"), { recursive: true });
   const sourceManifest = JSON.parse(await readFile(path.join(packageRoot, ".codex-plugin", "plugin.json"), "utf8"));
   await writeFile(
@@ -328,6 +324,8 @@ async function main() {
   await mkdir(parent, { recursive: true });
   const temporaryRoot = await mkdtemp(path.join(parent, ".nacl-skills-only-"));
   const staging = path.join(temporaryRoot, "nacl-skills-only");
+  const previous = path.join(temporaryRoot, "previous");
+  let keepPrevious = false;
   try {
     const skills = await build(staging);
     const manifest = JSON.parse(await readFile(path.join(staging, ".codex-plugin", "plugin.json"), "utf8"));
@@ -335,6 +333,7 @@ async function main() {
     if (options.archiveOutput && path.basename(options.archiveOutput) !== archiveName) {
       throw new Error(`Portal archive filename must be ${archiveName}`);
     }
+    let archive;
     if (options.archiveOutput) {
       const payload = await artifactFiles(staging);
       const releaseManifest = {
@@ -355,16 +354,42 @@ async function main() {
         },
       };
       await writeFile(path.join(staging, "release-manifest.json"), `${JSON.stringify(releaseManifest, null, 2)}\n`, { mode: 0o644 });
+      archive = await buildDeterministicZip(staging);
     }
-    await rm(options.output, { recursive: true, force: true });
-    await cp(staging, options.output, { recursive: true, preserveTimestamps: false });
+    let hadPrevious = true;
+    try {
+      await rename(options.output, previous);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      hadPrevious = false;
+    }
+    try {
+      await rename(staging, options.output);
+    } catch (error) {
+      if (hadPrevious) {
+        try {
+          await rename(previous, options.output);
+        } catch (restoreError) {
+          keepPrevious = true;
+          throw new AggregateError([error, restoreError], `Could not publish or restore the Skills-only bundle. Previous bundle kept at ${previous}`);
+        }
+      }
+      throw error;
+    }
     process.stdout.write(`Built Skills-only bundle at ${options.output} (${skills.length} self-contained skills).\n`);
-    if (options.archiveOutput) {
-      const archive = await writeDeterministicZip(staging, options.archiveOutput);
-      process.stdout.write(`Portal archive: ${options.archiveOutput}\nSHA256: ${archive.sha256}\nBytes: ${archive.size}\nFiles: ${archive.fileCount}\n`);
+    if (archive) {
+      await mkdir(path.dirname(options.archiveOutput), { recursive: true });
+      await writeFile(options.archiveOutput, archive.bytes, { mode: 0o644 });
+      process.stdout.write(`Portal archive: ${options.archiveOutput}\nSHA256: ${archive.sha256}\nBytes: ${archive.bytes.length}\nFiles: ${archive.fileCount}\n`);
     }
   } finally {
-    await rm(temporaryRoot, { recursive: true, force: true });
+    if (!keepPrevious) {
+      try {
+        await rm(temporaryRoot, { recursive: true, force: true });
+      } catch (error) {
+        console.warn(`Could not clean Skills-only staging at ${temporaryRoot}: ${error.message}`);
+      }
+    }
   }
 }
 
