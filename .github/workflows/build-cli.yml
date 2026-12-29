@@ -4,6 +4,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - '.github/workflows/build-cli.yml'
       - 'docmost-sync/**'
       - 'yougile-setup/**'
       - 'analyst-tool/**'
@@ -56,7 +57,7 @@ jobs:
           npm run build
 
   e2e-analyst-tool:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build-analyst-tool
     steps:
       - uses: actions/checkout@v4
