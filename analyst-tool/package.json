@@ -19,6 +19,11 @@
     "web",
     "e2e"
   ],
+  "overrides": {
+    "fastify": {
+      "light-my-request": "6.6.0"
+    }
+  },
   "scripts": {
     "dev": "concurrently --kill-others --names server,web \"npm run dev --workspace=server\" \"npm run dev --workspace=web\"",
     "build": "npm run build --workspace=server && npm run build --workspace=web",

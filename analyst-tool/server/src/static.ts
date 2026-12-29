@@ -38,11 +38,11 @@ export async function registerStaticServing(fastify: FastifyInstance): Promise<v
     // Serve index.html for directory requests.
     index: 'index.html',
     // Apply cache headers based on file path.
-    setHeaders(res, filePath) {
+    setHeaders(reply, filePath) {
       if (filePath.includes('/assets/')) {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        reply.header('Cache-Control', 'public, max-age=31536000, immutable');
       } else if (filePath.endsWith('index.html')) {
-        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
       }
     },
   });

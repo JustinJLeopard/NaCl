@@ -79,7 +79,10 @@ export async function startServer(options: StartServerOptions): Promise<() => Pr
     ? false // same-origin; no CORS header needed
     : (['http://localhost:3582', `http://${host}:3582`] as string[]);
 
-  await server.register(cors, { origin: allowedOrigins });
+  await server.register(cors, {
+    origin: allowedOrigins,
+    methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE'],
+  });
   await server.register(websocket);
 
   // ── health ────────────────────────────────────────────────────────────────
