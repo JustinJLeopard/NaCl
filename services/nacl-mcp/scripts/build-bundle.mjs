@@ -59,6 +59,9 @@ async function buildTree(root) {
       `codex-plugin-src/package/runtime/graph-gateway/${name}`,
     );
   }
+  // The bundled topology test imports this fixture before checking its Docker opt-in.
+  const topologyFixture = "tests/codex-plugin/scripts/neo4j-image-fixture.mjs";
+  await add(path.join(repoRoot, topologyFixture), topologyFixture);
   await add(path.join(repoRoot, "LICENSE"), "LICENSE");
   records.sort((left, right) => left.path.localeCompare(right.path));
   const bundledService = path.join(root, "services", "nacl-mcp");

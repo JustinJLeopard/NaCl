@@ -26,7 +26,10 @@ async function filesUnder(root) {
 }
 
 function run(command, args, cwd) {
-  const result = spawnSync(command, args, { cwd, encoding: "utf8", timeout: 120_000 });
+  // The extracted package's test runner must start as a standalone runner.
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 120_000 });
   assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
   return result;
 }
