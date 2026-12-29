@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -109,13 +109,47 @@ test("deterministic public MCP archive is exact, self-testing, and checkout-inde
         crossDevice.skip("no separate temporary filesystem");
         return;
       }
-      const otherTmp = await mkdtemp("/dev/shm/nacl-bundle-test-");
+      const otherTmp = await mkdtemp("/dev/shm/nacl-bundle-test-").catch((error) => {
+        if (!["EACCES", "EPERM", "EROFS"].includes(error.code)) throw error;
+        crossDevice.skip(`alternate temporary filesystem is unwritable (${error.code})`);
+      });
+      if (!otherTmp) return;
       try {
         run(process.execPath, [builder], extractedService, { TMPDIR: otherTmp });
         assert.deepEqual(await readdir(dist), ["nacl-public-mcp-bundle", "nacl-public-mcp-bundle.tar"]);
         assert.deepEqual(await readFile(path.join(dist, "nacl-public-mcp-bundle.tar")), await readFile(archive));
       } finally {
         await rm(otherTmp, { recursive: true, force: true });
+      }
+    });
+
+    await t.test("cleanup failure reports the retained backup after publishing", async (cleanup) => {
+      if (process.platform === "win32" || process.getuid() === 0) {
+        cleanup.skip("requires an unprivileged POSIX user");
+        return;
+      }
+      const locked = path.join(dist, "locked");
+      await mkdir(locked);
+      await writeFile(path.join(locked, "file"), "previous bundle\n");
+      await chmod(locked, 0o555);
+      try {
+        const result = run(process.execPath, [builder], extractedService, { TMPDIR: temporary });
+        const [retained] = (await readdir(extractedService)).filter((name) => name.startsWith(".nacl-public-mcp-build-"));
+        assert.ok(retained, result.stderr);
+        const staged = path.join(extractedService, retained);
+        assert.ok(result.stderr.includes(staged), result.stderr);
+        assert.deepEqual(await readFile(path.join(dist, "nacl-public-mcp-bundle.tar")), await readFile(archive));
+        assert.equal(await readFile(path.join(staged, "previous", "locked", "file"), "utf8"), "previous bundle\n");
+      } finally {
+        const paths = [locked];
+        for (const name of await readdir(extractedService)) {
+          if (name.startsWith(".nacl-public-mcp-build-")) paths.push(path.join(extractedService, name, "previous", "locked"));
+        }
+        for (const filename of paths) {
+          await chmod(filename, 0o755).catch((error) => {
+            if (error.code !== "ENOENT") throw error;
+          });
+        }
       }
     });
   } finally {

@@ -171,7 +171,14 @@ async function publish(bundle) {
       throw error;
     }
   } finally {
-    if (!keepPrevious) await rm(temporary, { recursive: true, force: true });
+    if (!keepPrevious) {
+      try {
+        await rm(temporary, { recursive: true, force: true });
+      } catch (error) {
+        // Cleanup must not obscure whether dist was published or restored.
+        console.warn(`Could not clean bundle staging at ${temporary}: ${error.message}`);
+      }
+    }
   }
 }
 
